@@ -1,0 +1,397 @@
+-- XDMC HUB | RED EDITION (LocalScript em StarterPlayerScripts)
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local TeleportService = game:GetService("TeleportService")
+local GuiService = game:GetService("GuiService")
+
+local player = Players.LocalPlayer
+
+local gui = Instance.new("ScreenGui")
+gui.Name = "XDMCHub"
+gui.ResetOnSpawn = false
+gui.DisplayOrder = 100
+gui.Parent = player:WaitForChild("PlayerGui")
+
+local RED = Color3.fromRGB(125, 0, 0)
+local DARK = Color3.fromRGB(55, 0, 0)
+local WHITE = Color3.fromRGB(255, 255, 255)
+local GRAY = Color3.fromRGB(150, 150, 150)
+
+-- Arrastar só pelo título (assim a lista consegue rolar)
+local function makeDraggable(frame, handle)
+	local dragging, dragStart, startPos
+	handle.InputBegan:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			dragging, dragStart, startPos = true, input.Position, frame.Position
+			input.Changed:Connect(function()
+				if input.UserInputState == Enum.UserInputState.End then dragging = false end
+			end)
+		end
+	end)
+	UserInputService.InputChanged:Connect(function(input)
+		if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+			local d = input.Position - dragStart
+			frame.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X, startPos.Y.Scale, startPos.Y.Offset + d.Y)
+		end
+	end)
+end
+
+local function makeWindow(name, title, position, height)
+	local frame = Instance.new("Frame")
+	frame.Name = name
+	frame.Size = UDim2.fromOffset(190, height)
+	frame.Position = position
+	frame.BackgroundColor3 = RED
+	frame.BorderSizePixel = 0
+	frame.Active = true
+	frame.Parent = gui
+	Instance.new("UICorner", frame).CornerRadius = UDim.new(0, 5)
+	local stroke = Instance.new("UIStroke", frame)
+	stroke.Color = WHITE
+	stroke.Thickness = 1
+
+	local label = Instance.new("TextLabel")
+	label.Size = UDim2.new(1, -10, 0, 28)
+	label.Position = UDim2.fromOffset(5, 5)
+	label.BackgroundTransparency = 1
+	label.Text = title
+	label.TextColor3 = WHITE
+	label.TextSize = 15
+	label.Font = Enum.Font.GothamBold
+	label.Active = true
+	label.Parent = frame
+	makeDraggable(frame, label)
+	return frame
+end
+
+local function makeButton(parent, text, y, callback)
+	local button = Instance.new("TextButton")
+	button.Size = UDim2.new(1, -16, 0, 30)
+	button.Position = UDim2.fromOffset(8, y)
+	button.BackgroundColor3 = DARK
+	button.TextColor3 = WHITE
+	button.Text = text
+	button.TextSize = 12
+	button.Font = Enum.Font.GothamBold
+	button.BorderSizePixel = 0
+	button.Parent = parent
+	Instance.new("UICorner", button).CornerRadius = UDim.new(0, 5)
+	button.MouseButton1Click:Connect(callback)
+	return button
+end
+
+local function getParts()
+	local char = player.Character
+	if not char then return end
+	return char, char:FindFirstChild("HumanoidRootPart"), char:FindFirstChildOfClass("Humanoid")
+end
+
+-- ESTADO (tudo ON menos o FLY; janela do bring começa fechada)
+local enabled, bringVisible, flyEnabled, antiVoid, autoRejoin = true, false, false, true, true
+local bringEnabled, allEnabled, nonFriendsEnabled = true, true, true
+local selected = {}      -- [Player] = true
+local friendCache = {}   -- [UserId] = true/false (nil = ainda verificando)
+
+-- JANELAS
+local main = makeWindow("XDMC Main", "XDMC HUB", UDim2.new(1, -205, 0.35, 0), 266)
+local bring = makeWindow("Bring System", "BRING SYSTEM", UDim2.new(0, 15, 0.2, 0), 305)
+bring.Visible = false
+
+-- BRING SYSTEM
+local bringButton, allButton, friendsButton
+bringButton = makeButton(bring, "LOOP BRING: ON", 40, function()
+	bringEnabled = not bringEnabled
+	bringButton.Text = bringEnabled and "LOOP BRING: ON" or "LOOP BRING: OFF"
+end)
+
+allButton = makeButton(bring, "ALL: ON", 76, function()
+	allEnabled = not allEnabled
+	allButton.Text = allEnabled and "ALL: ON" or "ALL: OFF"
+end)
+
+friendsButton = makeButton(bring, "NON-FRIENDS: ON", 112, function()
+	nonFriendsEnabled = not nonFriendsEnabled
+	friendsButton.Text = nonFriendsEnabled and "NON-FRIENDS: ON" or "NON-FRIENDS: OFF"
+end)
+
+-- AMIGOS: verifica uma vez por jogador, fora do loop (IsFriendsWith trava se chamado todo frame)
+local function checkFriend(p)
+	if p == player then return end
+	task.spawn(function()
+		local ok, res = pcall(function() return player:IsFriendsWith(p.UserId) end)
+		friendCache[p.UserId] = ok and res or false
+	end)
+end
+
+-- Quem deve ser puxado:
+--   ALL ON            -> todos do servidor
+--   ALL OFF           -> só quem está marcado na lista (amigo ou não)
+--   NON-FRIENDS ON    -> nunca puxa amigos, nem com ALL, nem marcados na lista
+--   NON-FRIENDS OFF   -> amigos podem ser puxados (por ALL ou pela lista)
+local function shouldBring(p)
+	if not (allEnabled or selected[p]) then return false end
+	if nonFriendsEnabled then
+		local friend = friendCache[p.UserId]
+		if friend == nil or friend then return false end -- ainda verificando = não puxa por segurança
+	end
+	return true
+end
+
+-- LISTA DE JOGADORES (rola arrastando; tocar no nome deixa cinza transparente)
+local list = Instance.new("ScrollingFrame")
+list.Name = "PlayerList"
+list.Size = UDim2.new(1, -16, 0, 145)
+list.Position = UDim2.fromOffset(8, 152)
+list.BackgroundColor3 = DARK
+list.BorderSizePixel = 0
+list.ScrollBarThickness = 5
+list.ScrollingDirection = Enum.ScrollingDirection.Y
+list.CanvasSize = UDim2.new()
+list.AutomaticCanvasSize = Enum.AutomaticSize.Y
+list.Active = true
+list.Parent = bring
+
+local layout = Instance.new("UIListLayout")
+layout.Padding = UDim.new(0, 2)
+layout.SortOrder = Enum.SortOrder.Name
+layout.Parent = list
+
+local function paintItem(item, p)
+	if selected[p] then
+		item.BackgroundColor3 = GRAY
+		item.BackgroundTransparency = 0.6
+		item.TextTransparency = 0.4
+	else
+		item.BackgroundColor3 = RED
+		item.BackgroundTransparency = 0
+		item.TextTransparency = 0
+	end
+end
+
+local function updateList()
+	for _, item in ipairs(list:GetChildren()) do
+		if item:IsA("TextButton") then item:Destroy() end
+	end
+
+	for _, p in ipairs(Players:GetPlayers()) do
+		if p ~= player then
+			local item = Instance.new("TextButton")
+			item.Name = p.Name
+			item.Size = UDim2.new(1, -8, 0, 22)
+			item.TextColor3 = WHITE
+			item.Text = p.DisplayName
+			item.TextSize = 11
+			item.Font = Enum.Font.GothamBold
+			item.BorderSizePixel = 0
+			item.AutoButtonColor = false
+			item.Parent = list
+			Instance.new("UICorner", item).CornerRadius = UDim.new(0, 4)
+			paintItem(item, p)
+
+			item.MouseButton1Click:Connect(function()
+				selected[p] = not selected[p] or nil
+				paintItem(item, p)
+			end)
+		end
+	end
+end
+
+Players.PlayerAdded:Connect(function(p)
+	checkFriend(p)
+	updateList()
+end)
+Players.PlayerRemoving:Connect(function(p)
+	selected[p] = nil
+	friendCache[p.UserId] = nil
+	task.defer(updateList)
+end)
+for _, p in ipairs(Players:GetPlayers()) do checkFriend(p) end
+updateList()
+
+-- LOOP BRING
+local BRING_DISTANCE = 3 -- studs na sua frente
+
+RunService.Heartbeat:Connect(function()
+	if not (enabled and bringEnabled) then return end
+	local _, myRoot = getParts()
+	if not myRoot then return end
+
+	local targetCFrame = myRoot.CFrame * CFrame.new(0, 0, -BRING_DISTANCE)
+
+	for _, p in ipairs(Players:GetPlayers()) do
+		if p ~= player and shouldBring(p) then
+			local char = p.Character
+			local root = char and char:FindFirstChild("HumanoidRootPart")
+			if root then
+				root.AssemblyLinearVelocity = Vector3.zero
+				root.CFrame = targetCFrame
+			end
+		end
+	end
+end)
+
+-- REJOIN
+local rejoining = false
+local function rejoin()
+	if rejoining then return end
+	rejoining = true
+	local ok = pcall(function()
+		TeleportService:Teleport(game.PlaceId, player)
+	end)
+	if not ok then rejoining = false end
+end
+
+TeleportService.TeleportInitFailed:Connect(function(p)
+	if p == player then
+		task.wait(1)
+		rejoining = false
+	end
+end)
+
+-- BOTÕES DA JANELA PRINCIPAL
+local enableButton, flyButton, voidButton, autoRejoinButton
+enableButton = makeButton(main, "HABILITAR: ON", 40, function()
+	enabled = not enabled
+	enableButton.Text = enabled and "HABILITAR: ON" or "HABILITAR: OFF"
+end)
+
+makeButton(main, "BRING SYSTEM", 76, function()
+	bringVisible = not bringVisible
+	bring.Visible = bringVisible
+end)
+
+flyButton = makeButton(main, "FLY: OFF", 112, function()
+	flyEnabled = not flyEnabled
+	flyButton.Text = flyEnabled and "FLY: ON" or "FLY: OFF"
+end)
+
+voidButton = makeButton(main, "ANTI-VOID: ON", 148, function()
+	antiVoid = not antiVoid
+	voidButton.Text = antiVoid and "ANTI-VOID: ON" or "ANTI-VOID: OFF"
+end)
+
+autoRejoinButton = makeButton(main, "AUTO REJOIN: ON", 184, function()
+	autoRejoin = not autoRejoin
+	autoRejoinButton.Text = autoRejoin and "AUTO REJOIN: ON" or "AUTO REJOIN: OFF"
+end)
+
+makeButton(main, "REJOIN", 220, rejoin)
+
+-- FLY (WASD / analógico na direção da câmera, ESPAÇO sobe, CTRL desce)
+local flyVelocity, flyGyro
+local upHeld, downHeld = false, false
+
+UserInputService.InputBegan:Connect(function(input, processed)
+	if processed then return end
+	if input.KeyCode == Enum.KeyCode.Space then upHeld = true end
+	if input.KeyCode == Enum.KeyCode.LeftControl then downHeld = true end
+end)
+UserInputService.InputEnded:Connect(function(input)
+	if input.KeyCode == Enum.KeyCode.Space then upHeld = false end
+	if input.KeyCode == Enum.KeyCode.LeftControl then downHeld = false end
+end)
+
+local function stopFly()
+	if flyVelocity then flyVelocity:Destroy() flyVelocity = nil end
+	if flyGyro then flyGyro:Destroy() flyGyro = nil end
+	local _, _, hum = getParts()
+	if hum then hum.PlatformStand = false end
+end
+
+local FLY_SPEED = 60
+
+RunService.Heartbeat:Connect(function()
+	local _, root, hum = getParts()
+	if not (root and hum) then return end
+
+	if enabled and flyEnabled then
+		if not flyVelocity then
+			flyVelocity = Instance.new("BodyVelocity")
+			flyVelocity.MaxForce = Vector3.new(1e5, 1e5, 1e5)
+			flyVelocity.Velocity = Vector3.zero
+			flyVelocity.Parent = root
+			flyGyro = Instance.new("BodyGyro")
+			flyGyro.MaxTorque = Vector3.new(1e5, 1e5, 1e5)
+			flyGyro.P = 9000
+			flyGyro.Parent = root
+		end
+		hum.PlatformStand = true
+
+		local cam = workspace.CurrentCamera
+		local move = hum.MoveDirection
+		local look = cam.CFrame.LookVector
+		local right = cam.CFrame.RightVector
+		local flatLook = Vector3.new(look.X, 0, look.Z)
+		local flatRight = Vector3.new(right.X, 0, right.Z)
+		local vel = Vector3.zero
+		if move.Magnitude > 0 and flatLook.Magnitude > 0 and flatRight.Magnitude > 0 then
+			vel = look * move:Dot(flatLook.Unit) + right * move:Dot(flatRight.Unit)
+		end
+		if upHeld then vel += Vector3.new(0, 1, 0) end
+		if downHeld then vel -= Vector3.new(0, 1, 0) end
+
+		flyVelocity.Velocity = vel * FLY_SPEED
+		flyGyro.CFrame = cam.CFrame
+	elseif flyVelocity then
+		stopFly()
+	end
+end)
+
+player.CharacterAdded:Connect(function()
+	flyVelocity, flyGyro = nil, nil
+end)
+
+-- VOID: AUTO REJOIN reentra no jogo assim que detecta que você foi levado pro void
+-- (caindo, teleportado pra baixo, arremessado pra muito longe, ou com o corpo apagado pelo void).
+-- ANTI-VOID volta para o último chão seguro. Se os dois estiverem ligados, o AUTO REJOIN ganha.
+local VOID_MARGIN = 80   -- studs acima do void em que a proteção dispara
+local FAR_LIMIT = 1e5    -- distância considerada "arremessado pra fora do mapa"
+local lastSafe
+local rootChar           -- personagem em que já vimos o HumanoidRootPart
+
+local function isOutOfWorld(pos)
+	if pos.X ~= pos.X or pos.Y ~= pos.Y or pos.Z ~= pos.Z then return true end -- NaN
+	return math.abs(pos.X) > FAR_LIMIT or math.abs(pos.Y) > FAR_LIMIT or math.abs(pos.Z) > FAR_LIMIT
+end
+
+RunService.Heartbeat:Connect(function()
+	if not (enabled and (antiVoid or autoRejoin)) then return end
+	local char, root, hum = getParts()
+	if not char then return end
+
+	-- o void apagou o corpo antes de dar tempo de detectar a queda
+	if not root then
+		if autoRejoin and rootChar == char then rejoin() end
+		return
+	end
+	rootChar = char
+	if not hum then return end
+
+	local voidY = workspace.FallenPartsDestroyHeight + VOID_MARGIN
+	if root.Position.Y <= voidY or isOutOfWorld(root.Position) then
+		if autoRejoin then
+			root.AssemblyLinearVelocity = Vector3.zero -- segura a queda enquanto teleporta
+			rejoin()
+		elseif lastSafe then
+			root.AssemblyLinearVelocity = Vector3.zero
+			char:PivotTo(lastSafe)
+		end
+	elseif hum.FloorMaterial ~= Enum.Material.Air then
+		lastSafe = root.CFrame + Vector3.new(0, 3, 0)
+	end
+end)
+
+-- EXPULSO DO SERVIDOR: com AUTO REJOIN ligado, tenta reentrar quando aparece a tela de desconexão.
+-- (Nem todo ambiente deixa ler essa tela; por isso fica dentro de pcall. Banimento de verdade não tem como contornar.)
+pcall(function()
+	GuiService.ErrorMessageChanged:Connect(function()
+		if not (enabled and autoRejoin) then return end
+		local ok, msg = pcall(function() return GuiService:GetErrorMessage() end)
+		if (not ok) or (msg and msg ~= "") then
+			rejoining = false
+			rejoin()
+		end
+	end)
+end)
